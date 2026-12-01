@@ -1398,10 +1398,14 @@ def _reply_rules(answer: str) -> str:
 
 def classify_reply(question: str, answer: str, sid: str = "") -> str:
     """What kind of reply this is: ANSWER, REPEAT (ask the same question again), DONT_KNOW
-    (no follow-up, move to a new topic) or WAIT (give them a moment, same question).
+    (no follow-up, move to a new topic), WAIT (give them a moment, same question) or UNCLEAR
+    (speech-to-text came back in a non-English script: ask them to say the answer again).
     Only short replies go to the LLM (RUNTIME_CONFIG reply_model, default gpt-4.1-mini); a
     long reply is an answer. Falls back to the phrase rules on error or timeout."""
     a = (answer or "").strip()
+    if a and _is_foreign_script(a):   # speech-to-text came back in another language
+        log.info(f"[ReplyCheck] {sid[:8]} UNCLEAR (non-English script) | \"{a[:60]}\"")
+        return "UNCLEAR"
     if not a or len(a.split()) > REPLY_CHECK_MAX_WORDS:
         return "ANSWER"
     box = {}
@@ -1432,6 +1436,32 @@ def classify_reply(question: str, answer: str, sid: str = "") -> str:
 
 
 WAIT_REPLY = "Sure, take your time. Answer whenever you're ready."
+UNCLEAR_REPLY = "Sorry, your voice wasn't clear. Could you please repeat your answer?"
+UNCLEAR_MAX_RETRIES = 2   # per question; after that the reply is kept as the answer
+
+
+def _is_foreign_script(text: str) -> bool:
+    """True when a real share of the reply is in a non-Latin script (speech-to-text produced
+    Chinese / Urdu / Telugu etc. from an English answer): at least 3 such letters, and either
+    half of all letters or fewer than 8 English words besides. A real English answer with a few
+    foreign words in it is kept, and so is one with a stray symbol (μ)."""
+    letters = [ch for ch in (text or "") if ch.isalpha()]
+    if not letters:
+        return False
+    foreign = sum(1 for ch in letters if not ("a" <= ch.lower() <= "z" or "À" <= ch <= "ɏ"))
+    english_words = len(re.findall(r"\b[A-Za-z]{2,}\b", text))
+    return foreign >= 3 and (foreign / len(letters) >= 0.5 or english_words < 8)
+
+
+def _unclear_retry(session) -> bool:
+    """Count one 'voice not clear' retry for the current question; False once the limit is
+    reached (the reply is then kept as the answer, so the interview never loops)."""
+    key = str(len(session.get("conversation") or []) - 1)
+    counts = session.setdefault("_unclear_retries", {})
+    if counts.get(key, 0) >= UNCLEAR_MAX_RETRIES:
+        return False
+    counts[key] = counts.get(key, 0) + 1
+    return True
 
 
 def _is_short_ack(segment: str) -> bool:
@@ -3307,6 +3337,12 @@ def generate_question(session, candidate_answer: str, no_response: bool = False)
     if session["conversation"] and not no_response:
         last_question = session["conversation"][-1].get("question", "")
         reply_kind = classify_reply(last_question, candidate_answer, session.get("id", ""))
+        if reply_kind == "UNCLEAR":
+            if _unclear_retry(session):   # spoken only; the screen keeps the question
+                log.info(f"[UnclearReply] \"{candidate_answer[:60]}\" - asking to repeat the answer")
+                return {"question": UNCLEAR_REPLY, "should_end": False, "pause_prompt": True,
+                        "llm_ms": 0, "repeat_question": True}
+            reply_kind = "ANSWER"
         if reply_kind == "REPEAT":   # ask the same question again; the request is not an answer
             log.info(f"[RepeatRequest] \"{candidate_answer[:60]}\" - repeating question")
             return {"question": last_question, "should_end": False, "pause_prompt": False,
@@ -3619,6 +3655,11 @@ The score for each group reflects the candidate's COMBINED performance across th
 In addition to the overall assessment, do ALL of these:
 - Score each group from QUESTION GROUPS as ONE entry in "per_question". Judge the candidate's combined technical merit across all answers in the group at THIS candidate's level.
 
+SPEECH-TO-TEXT MISHEARINGS — the answers were spoken and transcribed automatically, so some words are misheard. Read each misheard word as the term the candidate clearly meant ONLY when it sounds like / is spelled close to a real term AND fits the question, e.g. "grip command" → grep, "RedZad adapter" → reg adapter, "electrovibration" → electromigration, "tick-tock timescale" → `timescale, "UML" → UVM, "grid coding" → Gray coding. Then score the answer with that term.
+- Correct only those single words or short phrases. Do NOT rewrite, complete or improve the answer, and do NOT credit any point, step or reasoning the candidate did not actually say.
+- If you cannot tell which term was meant, leave it as it is.
+- Never reduce a score for spelling or for a misheard word; judge only the technical content. A correct answer with misheard terms must get the SAME score as the same answer spelled correctly — do not deduct for "garbled", "unclear" or "imprecise" terminology caused by transcription, and do not mention it in the comment.
+
 SCORING PHILOSOPHY — read carefully, this is STRICT:
 - Score each answer based purely on the DEPTH, SPECIFICITY, and CORRECTNESS the candidate demonstrates in their response. High scores require genuine understanding shown through concrete examples, specific numbers, real decisions, actual tool usage, or causal reasoning. Textbook definitions without application score LOW.
 
@@ -3704,6 +3745,64 @@ def _fill_eval_prompt(template: str, **kw) -> str:
     for k, v in kw.items():
         out = out.replace("{" + k + "}", str(v))
     return out
+
+
+from difflib import SequenceMatcher
+STT_FIX_MIN_SIMILARITY = 0.6   # spelling similarity a fix needs (difflib ratio); "tree"/"grep" is 0.50
+_STT_FIX_SYSTEM = (
+    "The answers below were spoken by a VLSI interview candidate and transcribed by speech-to-text, "
+    "so some technical words are misheard (\"grip\" for grep, \"electrovibration\" for electromigration, "
+    "\"RedZad adapter\" for reg adapter, \"set up slack\" for setup slack, \"UML\" for UVM). For each answer, "
+    "list ONLY the misheard words or short phrases and the technical term the candidate clearly meant, "
+    "judging by the sound/spelling AND the question. Rules:\n"
+    "- \"from\" must be copied exactly from the answer; \"to\" is the intended term, at most 4 words.\n"
+    "- \"to\" must SOUND like \"from\" (a mishearing), not just be the right answer. If the candidate "
+    "said a different real term (e.g. \"tree\" when the answer is grep), keep it — that is their answer.\n"
+    "- Never fix grammar, add missing content, complete an idea or change what the candidate claimed.\n"
+    "- Skip anything you are not sure about. Most answers need no fix.\n"
+    "Return ONLY JSON: {\"fixes\": [{\"q\": <answer number>, \"from\": \"...\", \"to\": \"...\"}]}")
+
+
+def _stt_corrected_conversation(session) -> tuple:
+    """Scoring only: a copy of the conversation with misheard technical words replaced (one LLM
+    call, RUNTIME_CONFIG stt_fix_model, default gpt-4.1-mini). The stored transcript is never
+    changed. Returns (conversation, applied fixes). On any error the original conversation."""
+    conv = [dict(e) for e in session.get("conversation", [])]
+    items = [(i, e) for i, e in enumerate(conv) if (e.get("question") or "").strip() and (e.get("answer") or "").strip()]
+    if not items:
+        return conv, []
+    text = "\n".join(f"[{n}] Q: {e['question'].strip()}\n[{n}] A: {e['answer'].strip()}" for n, (_, e) in enumerate(items, 1))
+    try:
+        raw, _ = call_llm([{"role": "system", "content": _STT_FIX_SYSTEM}, {"role": "user", "content": text[:30000]}],
+                          model_id=RUNTIME_CONFIG.get("stt_fix_model") or "gpt-4.1-mini",
+                          temperature=0.0, max_tokens=1500)
+        fixes = (safe_json(raw) or {}).get("fixes") or []
+    except Exception as e:
+        log.warning(f"[STTFix] {str(session.get('id', ''))[:8]} skipped: {e}")
+        return conv, []
+    applied = []
+    for f in fixes if isinstance(fixes, list) else []:
+        try:
+            n, src, dst = int(f.get("q")), str(f.get("from", "")).strip(), str(f.get("to", "")).strip()
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if not (1 <= n <= len(items)) or not src or not dst or src.lower() == dst.lower() \
+                or len(dst.split()) > 4 or len(src.split()) > 6:
+            continue
+        # must be spelled close to what was said ("grip"/"grep" 0.75), not a different answer
+        # ("tree"/"grep" 0.50, "validator"/"full adder" 0.32)
+        if SequenceMatcher(None, src.lower(), dst.lower()).ratio() < STT_FIX_MIN_SIMILARITY:
+            continue
+        e = items[n - 1][1]
+        pat = re.compile(r"(?<!\w)" + re.escape(src) + r"(?!\w)", re.I)
+        if not pat.search(e["answer"]):
+            continue   # must be words that are really in the answer
+        e["answer"] = pat.sub(dst, e["answer"])
+        applied.append({"q": n, "from": src, "to": dst})
+    if applied:
+        log.info(f"[STTFix] {str(session.get('id', ''))[:8]} {len(applied)} fixes: "
+                 + "; ".join(f"{a['from']} -> {a['to']}" for a in applied[:12]))
+    return conv, applied
 
 
 def _build_eval_transcript(session, max_chars: int = 25000) -> str:
@@ -3913,11 +4012,14 @@ def evaluate_interview(session) -> dict:
             level=level.replace("_", " "),
             years=resume.get("years_experience", 0),
             num_answers=answered,
-            transcript=_build_eval_transcript(session),
+            transcript="{transcript}",
         )
+        # Score from a copy with misheard technical words fixed; the stored transcript is unchanged.
+        fixed_conv, stt_fixes = _stt_corrected_conversation(session)
+        transcript = _build_eval_transcript({**session, "conversation": fixed_conv})
+        prompt = prompt.replace("{transcript}", transcript, 1)
 
         model = RUNTIME_CONFIG.get("eval_model", "gpt-4o-mini")
-        transcript = _build_eval_transcript(session)
         log.info(f"[Eval] {sid[:8]} — transcript length: {len(transcript)} chars, answered: {answered}, level: {level}, model: {model}")
         t0 = time.time()
         try:
@@ -3947,6 +4049,7 @@ def evaluate_interview(session) -> dict:
             "cost_usd": round(usage["cost_usd"], 6),
             "ts": time.time(),
             **parsed,
+            "stt_fixes": stt_fixes,   # misheard words read as the intended term for scoring
         }
         if not parsed:
             result["parse_error"] = True
@@ -5488,10 +5591,15 @@ def stream_answer(data: dict):
         if session["conversation"]:
             last_q = session["conversation"][-1].get("question", "")
             reply_kind = classify_reply(last_q, answer, sid)
-        if reply_kind in ("REPEAT", "WAIT"):
-            spoken = last_q if reply_kind == "REPEAT" else WAIT_REPLY
-            log.info(f"[{'RepeatRequest' if reply_kind == 'REPEAT' else 'WaitRequest'}] {sid[:8]} — "
-                     f"\"{answer[:60]}\" → same question")
+        if reply_kind == "UNCLEAR":
+            if _unclear_retry(session):
+                sessions[sid] = session   # keep the retry count (this path returns early)
+            else:
+                reply_kind = "ANSWER"
+        if reply_kind in ("REPEAT", "WAIT", "UNCLEAR"):
+            spoken = {"REPEAT": last_q, "WAIT": WAIT_REPLY, "UNCLEAR": UNCLEAR_REPLY}[reply_kind]
+            log.info(f"[{ {'REPEAT': 'RepeatRequest', 'WAIT': 'WaitRequest', 'UNCLEAR': 'UnclearReply'}[reply_kind] }] "
+                     f"{sid[:8]} — \"{answer[:60]}\" → same question")
             audio_bytes = tts_chunk(spoken)
             yield f"data: {json.dumps({'type': 'text', 'content': spoken, 'done': True})}\n\n"
             if audio_bytes:
