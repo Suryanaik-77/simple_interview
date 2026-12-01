@@ -3005,31 +3005,14 @@ def _record_mismatch_evaluation(session, cand: str, role: str):
     return result
 
 
-# ── Stop Decision Agent ────────────────────────────────────────────────────
-# The interviewer LLM won't reliably self-terminate a weak candidate (prompt
-# hints get ignored), so a dedicated agent OWNS the stop decision. It is dormant
-# until the question minimum is met, then on EVERY turn it judges whether the
-# interview should continue. When it says STOP the SERVER ends the interview —
-# it does not depend on the interviewer model emitting [END_INTERVIEW].
-STOP_AGENT_MIN_Q = 15       # dormant until this many answered questions
-STOP_AGENT_HARD_MAX = 30    # absolute ceiling — always stop here
-
-# Fixed rubric — kept as a stable prefix so the LLM provider can prompt-cache it
-# (and the transcript that follows) across every turn. The only thing that varies
-# per call is the short dynamic tail appended after the transcript.
-_STOP_AGENT_RUBRIC = """You are the STOP CONTROLLER for a live technical interview. Your ONLY job is to decide whether to END the interview now or let it CONTINUE. You never ask questions.
-
-Apply these rules using the number of questions answered (given at the end):
-- Fewer than 16 answered: END only if the candidate is clearly weak — vague, thin, wrong, or unable to show real depth/ownership. If the candidate is strong OR even borderline, CONTINUE; a strong candidate must be probed across more questions before you end. Do not end a strong candidate this early.
-- 16 to 23 answered: END unless the candidate is still clearly strong AND recent answers keep revealing new depth. A merely decent, borderline, or plateauing candidate has shown enough — END.
-- 24 or more answered: END unless the candidate is exceptional and every recent answer still adds real signal."""
+# ── Interview length ──────────────────────────────────────────────────────
+# The interview runs for the full time set in admin settings (session_minutes);
+# _should_end_interview ends it at the time limit. There is no question-count stop.
 
 def _count_answered(session) -> int:
-    """Single source of truth for "how many questions the candidate answered".
-    The stop agent and the evaluator MUST use this same count — otherwise the
-    stop agent can end an interview at its floor while the eval gate sees fewer
-    and skips scoring, leaving no score. Follow-ups are part of their parent
-    question, so they don't count as separate answered questions."""
+    """Single source of truth for "how many questions the candidate answered"
+    (progress shown to the browser/LMS and the eval gate). Follow-ups are part of
+    their parent question, so they don't count as separate answered questions."""
     return sum(1 for e in session.get("conversation", [])
                if (e.get("answer") or "").strip() and not e.get("is_followup"))
 
@@ -3037,82 +3020,6 @@ def _count_answered(session) -> int:
 def _progress(session) -> dict:
     """Main-question progress sent to the browser/LMS — follow-ups count with their parent."""
     return {"answered_questions": _count_answered(session), "min_questions": MIN_ANSWERS_FOR_EVAL}
-
-def _stop_agent_transcript(session, max_chars: int = 16000) -> str:
-    # Oldest-first so the string grows as a stable prefix across turns (good for
-    # prompt caching). The cap is generous enough that a normal 30-question
-    # interview is never truncated; only a pathologically long one keeps the tail.
-    lines = []
-    for e in session.get("conversation", []):
-        q = (e.get("question") or "").strip()
-        if not q:
-            continue
-        a = (e.get("answer") or "").strip()
-        lines.append(f"Q: {q}\nA: {a or '(no answer)'}")
-    t = "\n\n".join(lines)
-    return t[-max_chars:]
-
-def _stop_agent_closing(session) -> str:
-    return ("That's everything I wanted to cover today. Thanks for taking the time and "
-            "for walking me through your work — we'll be in touch about the next steps. All the best.")
-
-def _stop_agent_decide(session) -> tuple[bool, str]:
-    """Decide whether to END the interview now. Only meaningful once the minimum
-    is met. Returns (should_stop, short_reason). Fails safe to CONTINUE."""
-    q = _count_answered(session)
-    if q < STOP_AGENT_MIN_Q:
-        return False, "below_min"
-    if q >= STOP_AGENT_HARD_MAX:
-        return True, "hard_max"
-    model = RUNTIME_CONFIG.get("stop_agent_model") or "gpt-4o-mini"
-    level = session.get("resume", {}).get("level", "") or "unknown"
-    transcript = _stop_agent_transcript(session)
-    # Prompt is ordered for prefix caching: FIXED rubric first, then the transcript
-    # (oldest-first, so it grows as a stable prefix across turns), then the small
-    # DYNAMIC state at the very end. Only the last ~30 tokens change each turn, so
-    # the model provider can cache the long stable prefix (rubric + transcript).
-    prompt = f"""{_STOP_AGENT_RUBRIC}
-
-Transcript so far:
-{transcript}
-
---- decide now ---
-State: {q} questions answered (minimum {STOP_AGENT_MIN_Q} met, hard maximum {STOP_AGENT_HARD_MAX}). Candidate level: {level}.
-Return ONLY JSON: {{"decision": "end" | "continue", "reason": "<max 8 words>"}}"""
-    t0 = time.time()
-    try:
-        raw, usage = call_llm([{"role": "user", "content": prompt}], model_id=model,
-                          temperature=0.0, max_tokens=40)
-        # Record the stop-agent's own LLM cost — it runs after every answer once the
-        # minimum is met, so it's a real per-interview cost that was previously
-        # discarded (usage thrown away) and never showed up in obs_log totals.
-        session.setdefault("obs_log", []).append(
-            _obs_entry("LLM_stop_agent", model, round((time.time() - t0) * 1000),
-                       input_tokens=usage.get("input_tokens", 0),
-                       output_tokens=usage.get("output_tokens", 0),
-                       cost_usd=usage.get("cost_usd", 0.0)))
-        m = re.search(r'\{.*\}', raw, re.S)
-        data = json.loads(m.group(0)) if m else {}
-        decision = str(data.get("decision", "continue")).strip().lower()
-        reason = str(data.get("reason", ""))[:60]
-        return (decision == "end"), (reason or decision)
-    except Exception as e:
-        log.warning(f"[StopAgent] decision failed ({e}) — continuing")
-        return False, "error"
-
-def _stop_agent_background(session):
-    """Run the stop decision OFF the critical path and stash the verdict on the
-    session for the next turn to enforce. Shares the session object and writes it
-    back so the verdict is visible to whichever worker handles the next request."""
-    try:
-        stop, reason = _stop_agent_decide(session)
-        session["_stop_decision"] = {"stop": bool(stop), "reason": reason,
-                                     "at_q": _count_answered(session)}
-        sessions[session["id"]] = session
-        if stop:
-            log.info(f"[StopAgent] verdict=END at {session['_stop_decision']['at_q']} — {reason}")
-    except Exception as e:
-        log.warning(f"[StopAgent] background decision failed: {e}")
 
 
 # ── Candidate Behavior Guard ───────────────────────────────────────────
@@ -3478,10 +3385,9 @@ def generate_question(session, candidate_answer: str, no_response: bool = False)
         return {"question": reply, "should_end": True, "llm_ms": llm_ms}
 
     # Check if LLM decided to end the interview
-    llm_end = "[END_INTERVIEW]" in question
-    if llm_end:
-        question = question.replace("[END_INTERVIEW]", "").strip()
-        _end_interview(session, reason="llm_decision")
+    # The interview runs until the time limit; a stray end tag does not end it.
+    llm_end = False
+    question = question.replace("[END_INTERVIEW]", "").strip()
 
     # Tag decisions (follow-up / scenario / type) are NOT made by the main prompt
     # anymore — a background classifier decides them by comparing this question with
@@ -5634,32 +5540,6 @@ def stream_answer(data: dict):
             yield f"data: {json.dumps({'type': 'done', 'turn': session['turn'], 'phase': 'ended', **_progress(session)})}\n\n"
             return
 
-        # Stop agent runs OFF the critical path (background thread, spawned below),
-        # so here we only ENFORCE its stashed verdict — instant, no added latency —
-        # plus a cheap synchronous hard-max guard so we can never exceed the ceiling.
-        _answered = _count_answered(session)
-        _sd = session.get("_stop_decision") or {}
-        _stop_now = (_answered >= STOP_AGENT_HARD_MAX) or (_answered >= STOP_AGENT_MIN_Q and _sd.get("stop"))
-        if _stop_now:
-            end_reason = "hard_max" if _answered >= STOP_AGENT_HARD_MAX else "stop_agent"
-            _end_interview(session, reason=end_reason)
-            reason = "hard_max" if _answered >= STOP_AGENT_HARD_MAX else _sd.get("reason", "")
-            log.info(f"[StopAgent] Ending at {_answered} questions — {reason}")
-            closing = _stop_agent_closing(session)
-            audio_bytes = tts_chunk(closing)
-            sessions[sid] = session
-            _evaluate_async(session)
-            yield f"data: {json.dumps({'type': 'text', 'content': closing, 'done': True, 'should_end': True})}\n\n"
-            if audio_bytes:
-                yield f"data: {json.dumps({'type': 'audio', 'data': base64.b64encode(audio_bytes).decode()})}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'turn': session['turn'], 'phase': 'ended', 'should_end': True, **_progress(session)})}\n\n"
-            return
-
-        # Spawn the stop agent in parallel (off the response path) to decide about
-        # the NEXT turn. Its verdict is enforced at the top of the next request.
-        if _answered >= STOP_AGENT_MIN_Q:
-            threading.Thread(target=_stop_agent_background, args=(session,), daemon=True).start()
-
         # Build prompt
         messages, followup_nudge = build_interview_prompt(session)
         turn = session["turn"]
@@ -5668,7 +5548,7 @@ def stream_answer(data: dict):
         pacing = f"\nPHASE: {phase} | Turn: {turn}"
         if topics_covered and not followup_nudge:
             pacing += f"\nTopics covered: {', '.join(topics_covered)}. Ask about DIFFERENT topics."
-        # Ending is owned by the stop agent (server-enforced), NOT the interviewer —
+        # Ending is owned by the time limit (server-enforced), NOT the interviewer —
         # so the interviewer must never end on its own. It keeps drilling weak answers
         # with follow-ups; the system classifies question type on its own (no tags).
         # Streamed text is spoken immediately, so a repeat can't be caught and retried
@@ -5892,9 +5772,9 @@ def stream_answer(data: dict):
             if ANTICHEAT_FEATURES.get("abuse_email_alert", {}).get("enabled", True):
                 threading.Thread(target=send_abuse_email, args=(session, answer), daemon=True).start()
         elif "[END_INTERVIEW]" in question:
+            # The interview runs until the time limit; a stray end tag does not end it.
             question = question.replace("[END_INTERVIEW]", "").strip()
-            _end_interview(session, reason="llm_decision")
-            is_end = True
+            log.info(f"[Stream] {sid[:8]} ignored [END_INTERVIEW] — interview runs to the time limit")
 
         # Pause prompts (e.g. "Take your time", "Go ahead, finish that thought") are
         # NOT new questions. Don't bump turn, don't append to history. The candidate's

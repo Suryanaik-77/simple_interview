@@ -1,8 +1,12 @@
-Latest change: suryanaik, 2026-12-01 — an answer that speech-to-text returned in another language (Chinese, Urdu, …) gets a spoken "Sorry, your voice wasn't clear. Could you please repeat your answer?" (question unchanged, nothing stored, at most 2 times per question); scoring reads misheard technical words as the intended term (`_stt_corrected_conversation`, scoring copy only, saved as `evaluation.stt_fixes`).
+Latest change: suryanaik, 2026-12-01 — the interview runs for the full time set in Admin → Interview settings (`session_minutes`, e.g. 30 or 40); the stop agent that ended it after 15–30 answered questions is removed, and a stray `[END_INTERVIEW]` from the interviewer is ignored.
 
 # Interview Questions (generation and repeat avoidance)
 
 How the interviewer picks the next question, and how it avoids repeating questions within one interview and across a student's interviews. Code: `main.py` (`build_interview_prompt`, `_pick_subtopic`, `_target_directive`, `_curriculum_block`, `_commit_reference`, `_previous_questions`, `_question_too_similar`).
+
+## Interview length
+
+The interview ends when the time set in Admin → Interview settings (`session_minutes`, 5–180) runs out (`_should_end_interview`, end reason `time_limit`). There is no question-count stop: the old stop agent (ended after 15–30 answers, reasons `stop_agent` / `hard_max`) is removed, and a stray `[END_INTERVIEW]` from the interviewer is stripped and ignored. It can still end early for no response in the first 5 minutes, abusive behaviour, anti-cheat (face, voice, camera), domain mismatch, or the student ending it.
 
 ## What the model sees each turn
 
