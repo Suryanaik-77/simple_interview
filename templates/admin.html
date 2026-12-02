@@ -3044,6 +3044,8 @@ function renderObsSummary(sum) {
     LLM_tag_classify:  {color:'#06B6D4',bg:'#ECFEFF',label:'Tag classify'},
     LLM_ai_detect:     {color:'#8B5CF6',bg:'#F5F3FF',label:'AI detection'},
     LLM_stop_agent:    {color:'#DB2777',bg:'#FDF2F8',label:'Stop agent'},
+    LLM_reply_check:   {color:'#4F46E5',bg:'#EEF2FF',label:'Reply check'},
+    LLM_stt_fix:       {color:'#65A30D',bg:'#F7FEE7',label:'STT word fix'},
     LLM_evaluation:    {color:'#7C3AED',bg:'#F5F3FF',label:'LLM eval'},
     STT:               {color:'#16A34A',bg:'#F0FDF4',label:'STT'},
     TTS:               {color:'#D97706',bg:'#FFFBEB',label:'TTS'},
@@ -3053,7 +3055,7 @@ function renderObsSummary(sum) {
   };
   // Show every step actually present in the data (known order first, then any
   // extras), so newly-added cost sources are never silently dropped.
-  const _ORDER = ['LLM_greeting','LLM_question','LLM_expected_points','LLM_tag_classify','LLM_ai_detect','LLM_stop_agent','LLM_evaluation','STT','TTS','TTS_greeting','Rekognition','resume_parsing'];
+  const _ORDER = ['LLM_greeting','LLM_question','LLM_expected_points','LLM_tag_classify','LLM_ai_detect','LLM_reply_check','LLM_stop_agent','LLM_stt_fix','LLM_evaluation','STT','TTS','TTS_greeting','Rekognition','resume_parsing'];
   const _present = Object.keys(by);
   const keys = _ORDER.filter(k=>_present.includes(k)).concat(_present.filter(k=>!_ORDER.includes(k)));
   // Any step present in the data but without a config gets a neutral fallback so

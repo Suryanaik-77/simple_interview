@@ -1,4 +1,4 @@
-Latest change: suryanaik, 2026-11-26 — new Configuration → Curriculum page where trainers review and edit the key points per curriculum sub-topic (stored in `app_config`, used by the interviewer).
+Latest change: suryanaik, 2026-12-01 — cost tracking: real OpenAI token usage on the live question path, cached prompt tokens priced at the discounted rate, and the reply check and STT word fix now record their cost (steps `LLM_reply_check`, `LLM_stt_fix`).
 
 # Admin Panel
 
@@ -20,6 +20,14 @@ Latest change: suryanaik, 2026-11-26 — new Configuration → Curriculum page w
 - UI: domain tabs with "approved x/y", progress bar, filter (all / not reviewed / needs change / approved / edited), search over sub-topic names and points; per sub-topic a points box (one per line), a note, Save / Save & approve / Needs change / Reset to draft.
 - Effect on interviews: `main._key_points()` uses the saved points (cache 60 s). The status is review tracking only — draft points are used until edited.
 - A sub-topic id shared by two domains (e.g. `SL / Topic1_Linux_OS_Basics`) has one shared entry.
+
+## Cost tracking (Observability)
+
+- Every paid call adds an `obs_log` entry on the session (`_obs_entry` in `main.py`); the admin cost views sum `cost_usd` per step. Steps not in `_OBS_STEP_ORDER` / `_ORDER` are still shown.
+- LLM cost: `_calc_llm_cost(model, input, output, cache_read, cache_write)` with `_LLM_PRICING` (per 1M tokens). `input_tokens` is the uncached part; cached tokens are billed at 0.25x (gpt-4.1), 0.5x (gpt-4o), 0.1x (gpt-5, Bedrock Claude); Bedrock cache writes 1.25x.
+- OpenAI usage: `_openai_usage` splits `prompt_tokens` into uncached + `cached_tokens`. The live question path (`stream_llm`) asks OpenAI for the real usage (`stream_options.include_usage`) and returns it in `usage_out`; it no longer estimates tokens.
+- STT: OpenAI token usage from the transcription response ($1.25 / $5 per 1M for gpt-4o-mini-transcribe). TTS: `_TTS_PRICING` per 1K characters (Inworld $0.015). Rekognition $0.001 per image.
+- Steps: LLM_question, LLM_greeting, LLM_expected_points, LLM_tag_classify, LLM_ai_detect, LLM_reply_check, LLM_stt_fix, LLM_evaluation, STT, TTS, TTS_greeting, Rekognition. Resume parsing goes to the separate `llm_calls` log, not the interview total.
 
 ## Other sections touched recently
 

@@ -799,16 +799,17 @@ def _estimate_message_tokens(messages: list, model: str = "") -> int:
 def _calc_llm_cost(model: str, input_tokens: int, output_tokens: int,
                    cache_read_tokens: int = 0, cache_creation_tokens: int = 0) -> float:
     """Calculate LLM cost in USD with prompt cache support.
-    Cache reads are 90% cheaper, cache writes are 25% more expensive (Bedrock Claude)."""
+    Cache reads: 0.1x for Bedrock Claude and gpt-5, 0.25x for gpt-4.1, 0.5x for gpt-4o.
+    Cache writes are 25% more expensive (Bedrock Claude only; OpenAI has none)."""
     pricing = _LLM_PRICING.get(model, (0.15, 0.60))  # default to gpt-4o-mini
     in_price, out_price = pricing
-    # NOTE: Anthropic/Bedrock report `input_tokens` as the UNCACHED input only —
-    # cache_read_input_tokens and cache_creation_input_tokens are separate, additive
-    # counts. So do NOT subtract them from input_tokens (that double-counts the
-    # discount and under-reports cost). Bill each bucket at its own rate:
-    #   fresh input 1x, cache reads 0.1x, cache writes 1.25x.
+    # NOTE: `input_tokens` is the UNCACHED input only — cache_read and cache_creation
+    # are separate, additive counts (Bedrock reports it that way; call_llm / stream_llm
+    # convert OpenAI's prompt_tokens, which include cached tokens, to the same form).
+    # So do NOT subtract them from input_tokens. Bill each bucket at its own rate.
+    cache_rate = 0.25 if model.startswith("gpt-4.1") else 0.5 if model.startswith("gpt-4o") else 0.1
     cost = (input_tokens * in_price
-            + cache_read_tokens * in_price * 0.1
+            + cache_read_tokens * in_price * cache_rate
             + cache_creation_tokens * in_price * 1.25
             + output_tokens * out_price) / 1_000_000
     return cost
@@ -968,13 +969,25 @@ def call_llm(messages, model_id="", temperature=0.5, max_tokens=500,
             temperature=temperature, max_tokens=max_tokens,
         )
     text = resp.choices[0].message.content.strip()
-    in_tok = resp.usage.prompt_tokens if resp.usage else input_est
-    out_tok = resp.usage.completion_tokens if resp.usage else _estimate_tokens(text, model)
+    if resp.usage:
+        return text, _openai_usage(model, resp.usage)
+    in_tok, out_tok = input_est, _estimate_tokens(text, model)
     return text, {"input_tokens": in_tok, "output_tokens": out_tok, "cost_usd": _calc_llm_cost(model, in_tok, out_tok)}
 
 
-def stream_llm(messages, model_id="", temperature=0.5, max_tokens=500):
-    """Stream LLM tokens. Yields text chunks. Works with OpenAI and Grok."""
+def _openai_usage(model: str, u) -> dict:
+    """OpenAI usage → our usage dict. prompt_tokens include the cached tokens; split them so
+    input_tokens is the uncached part and cached tokens get the cache rate."""
+    cached = getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", 0) or 0
+    in_tok = max(0, (u.prompt_tokens or 0) - cached)
+    out_tok = u.completion_tokens or 0
+    return {"input_tokens": in_tok, "output_tokens": out_tok, "cache_read_input_tokens": cached,
+            "cost_usd": _calc_llm_cost(model, in_tok, out_tok, cached)}
+
+
+def stream_llm(messages, model_id="", temperature=0.5, max_tokens=500, usage_out=None):
+    """Stream LLM tokens. Yields text chunks. Works with OpenAI and Grok.
+    usage_out (dict): filled with the real token usage when the stream ends (OpenAI, Bedrock)."""
     import httpx
     model = model_id or RUNTIME_CONFIG["qgen_model"]
 
@@ -998,20 +1011,25 @@ def stream_llm(messages, model_id="", temperature=0.5, max_tokens=500):
         try:
             for chunk in _stream_bedrock(messages, model, temperature, max_tokens):
                 yield chunk
+            if usage_out is not None:
+                usage_out.update(_last_stream_bedrock_usage)
         except Exception as e:
             log.error(f"[StreamLLM] Bedrock streaming error: {e}")
         return
 
-    # OpenAI streaming
+    # OpenAI streaming — include_usage adds a last chunk with the real token counts
     try:
         stream = openai_client.chat.completions.create(
             model=model, messages=messages,
             temperature=temperature, max_tokens=max_tokens,
             stream=True, timeout=httpx.Timeout(20.0),
+            stream_options={"include_usage": True},
         )
         for chunk in stream:
             if chunk.choices and chunk.choices[0].delta.content:
                 yield chunk.choices[0].delta.content
+            if getattr(chunk, "usage", None) and usage_out is not None:
+                usage_out.update(_openai_usage(model, chunk.usage))
     except Exception as e:
         log.error(f"[StreamLLM] OpenAI streaming error: {e}")
 
@@ -1396,7 +1414,7 @@ def _reply_rules(answer: str) -> str:
     return "ANSWER"
 
 
-def classify_reply(question: str, answer: str, sid: str = "") -> str:
+def classify_reply(question: str, answer: str, sid: str = "", session: dict | None = None) -> str:
     """What kind of reply this is: ANSWER, REPEAT (ask the same question again), DONT_KNOW
     (no follow-up, move to a new topic), WAIT (give them a moment, same question) or UNCLEAR
     (speech-to-text came back in a non-English script: ask them to say the answer again).
@@ -1412,11 +1430,18 @@ def classify_reply(question: str, answer: str, sid: str = "") -> str:
 
     def _run():
         try:
-            raw, _ = call_llm([{"role": "system", "content": _REPLY_SYSTEM},
-                               {"role": "user", "content": f"QUESTION: {question}\nREPLY: {a}"}],
-                              model_id=RUNTIME_CONFIG.get("reply_model") or "gpt-4.1-mini",
-                              temperature=0.0, max_tokens=20)
+            model = RUNTIME_CONFIG.get("reply_model") or "gpt-4.1-mini"
+            t0_r = time.time()
+            raw, usage = call_llm([{"role": "system", "content": _REPLY_SYSTEM},
+                                   {"role": "user", "content": f"QUESTION: {question}\nREPLY: {a}"}],
+                                  model_id=model, temperature=0.0, max_tokens=20)
             box["kind"] = str((safe_json(raw) or {}).get("kind", "")).strip().upper()
+            if session is not None:
+                session.setdefault("obs_log", []).append(
+                    _obs_entry("LLM_reply_check", model, round((time.time() - t0_r) * 1000),
+                               input_tokens=usage.get("input_tokens", 0), output_tokens=usage.get("output_tokens", 0),
+                               cost_usd=usage.get("cost_usd", 0.0),
+                               cache_read_tokens=usage.get("cache_read_input_tokens", 0)))
         except Exception as e:
             box["error"] = str(e)
 
@@ -2772,8 +2797,8 @@ concepts, different scenarios, different angles. If basic topics are exhausted, 
         # Time pacing — ensure missing question types get covered before time runs out
         started_at = session.get("started_at", 0)
         if started_at:
-            elapsed = time.time() - started_at
-            remaining_pct = max(0, 1 - elapsed / _session_max_sec())
+            _window = max(1, _session_ends_at(session) - started_at)
+            remaining_pct = max(0, (_session_ends_at(session) - time.time()) / _window)
             if remaining_pct < 0.35 and n_typed >= 4:
                 missing_types = []
                 if n_conc == 0:
@@ -2943,9 +2968,34 @@ def _interview_usage(email) -> tuple[int, int]:
     return used, (override if override is not None else _default_interview_limit())
 NO_RESPONSE_TIMEOUT_SEC = int(os.getenv("NO_RESPONSE_TIMEOUT_SEC", "300"))    # 5 minutes
 
+SLOT_MIN_REMAINING_SEC = 5 * 60   # a late start with less than this left is refused at launch
+
+
+def _parse_slot_start(value: str) -> float | None:
+    """LMS booked slot start → epoch seconds. Accepts epoch seconds or ISO 8601; an ISO
+    time without a timezone is read as IST (the LMS books in India time). None if empty."""
+    v = (value or "").strip()
+    if not v:
+        return None
+    if re.fullmatch(r"\d{9,11}(\.\d+)?", v):
+        return float(v)
+    dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone(timedelta(hours=5, minutes=30)))
+    return dt.timestamp()
+
+
+def _session_ends_at(session) -> float:
+    """When the interview must end: the booked slot's end if the LMS sent a slot start
+    (a late start only gets the time left in the slot), else started_at + session minutes."""
+    if session.get("ends_at"):
+        return session["ends_at"]
+    return session.get("started_at", 0) + _session_max_sec()
+
+
 def _should_end_interview(session) -> tuple[bool, str]:
     started = session.get("started_at", 0)
-    if started and (time.time() - started) > _session_max_sec():
+    if started and time.time() > _session_ends_at(session):
         return True, "We've run out of time. Thank you for your time."
     if started and not session.get("first_real_answer_at"):
         elapsed = time.time() - started
@@ -3243,7 +3293,7 @@ def generate_question(session, candidate_answer: str, no_response: bool = False)
     reply_kind = "ANSWER"
     if session["conversation"] and not no_response:
         last_question = session["conversation"][-1].get("question", "")
-        reply_kind = classify_reply(last_question, candidate_answer, session.get("id", ""))
+        reply_kind = classify_reply(last_question, candidate_answer, session.get("id", ""), session)
         if reply_kind == "UNCLEAR":
             if _unclear_retry(session):   # spoken only; the screen keeps the question
                 log.info(f"[UnclearReply] \"{candidate_answer[:60]}\" - asking to repeat the answer")
@@ -3679,9 +3729,14 @@ def _stt_corrected_conversation(session) -> tuple:
         return conv, []
     text = "\n".join(f"[{n}] Q: {e['question'].strip()}\n[{n}] A: {e['answer'].strip()}" for n, (_, e) in enumerate(items, 1))
     try:
-        raw, _ = call_llm([{"role": "system", "content": _STT_FIX_SYSTEM}, {"role": "user", "content": text[:30000]}],
-                          model_id=RUNTIME_CONFIG.get("stt_fix_model") or "gpt-4.1-mini",
-                          temperature=0.0, max_tokens=1500)
+        model = RUNTIME_CONFIG.get("stt_fix_model") or "gpt-4.1-mini"
+        t0 = time.time()
+        raw, usage = call_llm([{"role": "system", "content": _STT_FIX_SYSTEM}, {"role": "user", "content": text[:30000]}],
+                              model_id=model, temperature=0.0, max_tokens=1500)
+        session.setdefault("obs_log", []).append(
+            _obs_entry("LLM_stt_fix", model, round((time.time() - t0) * 1000),
+                       input_tokens=usage.get("input_tokens", 0), output_tokens=usage.get("output_tokens", 0),
+                       cost_usd=usage.get("cost_usd", 0.0), cache_read_tokens=usage.get("cache_read_input_tokens", 0)))
         fixes = (safe_json(raw) or {}).get("fixes") or []
     except Exception as e:
         log.warning(f"[STTFix] {str(session.get('id', ''))[:8]} skipped: {e}")
@@ -4537,6 +4592,7 @@ async def lms_launch(
     user_voice: UploadFile = File(...),
     callback_url: str = Form(""),
     batch_name: str = Form(""),
+    slot_start: str = Form(""),
 ):
     """LMS calls this to create a session and return the interview URL.
 
@@ -4558,6 +4614,10 @@ async def lms_launch(
     - domain: Interview domain (default: physical_design)
     - callback_url: LMS callback URL (deprecated)
     - batch_name: Group label for batch-wise result aggregation
+    - slot_start: Booked slot start time (ISO 8601, e.g. 2026-12-02T15:00:00+05:30, or epoch
+      seconds; no timezone = IST). The interview ends at slot_start + session minutes, so a
+      student who starts 10 minutes late in a 30-minute slot gets 20 minutes. Refused when
+      fewer than 5 minutes of the slot are left. Without it: the full session minutes.
 
     Each part must be sent as a multipart FILE part with a filename. A plain form
     field containing base64 is rejected as "Expected UploadFile, received: str".
@@ -4572,7 +4632,24 @@ async def lms_launch(
                        f"Interview limit reached. User has completed {interview_count} of "
                        f"{interview_limit} allowed interviews.")
 
-    log.info(f"[LMS-Launch] email={email} domain_raw='{domain}' name='{name}'")
+    # Booked slot: the interview ends when the slot ends, not session-minutes after a late start.
+    now = time.time()
+    try:
+        slot_ts = _parse_slot_start(slot_start)
+    except ValueError:
+        _launch_reject(400, "invalid_slot_start",
+                       f"slot_start '{slot_start}' is not a valid time. Use ISO 8601 (e.g. 2026-12-02T15:00:00+05:30) or epoch seconds.")
+    ends_at = None
+    if slot_ts is not None:
+        # never longer than the session minutes (an early start gets the normal length)
+        ends_at = min(slot_ts, now) + _session_max_sec()
+        if ends_at - now < SLOT_MIN_REMAINING_SEC:
+            _launch_reject(400, "slot_time_over",
+                           f"This interview slot has {max(0, int((ends_at - now) // 60))} minutes left, "
+                           f"less than the {SLOT_MIN_REMAINING_SEC // 60} minutes needed. Please book a new slot.")
+
+    log.info(f"[LMS-Launch] email={email} domain_raw='{domain}' name='{name}' slot_start='{slot_start}'"
+             + (f" -> {round((ends_at - now) / 60, 1)} min" if ends_at else ""))
     domain = domain.strip().lower().replace(" ", "_").replace("-", "_")
     domain = DOMAIN_ALIASES.get(domain, domain)
     if domain not in SUPPORTED_DOMAINS:
@@ -4710,6 +4787,9 @@ async def lms_launch(
         "difficulty_level": 1, "lms_source": True,
         "batch_name": batch_name.strip(),
     }
+    if ends_at:
+        session["slot_start"] = slot_ts
+        session["ends_at"] = ends_at
     if rekog_obs:
         session.setdefault("obs_log", []).append(rekog_obs)
     import base64
@@ -5496,7 +5576,7 @@ def stream_answer(data: dict):
         reply_kind = "ANSWER"
         if session["conversation"]:
             last_q = session["conversation"][-1].get("question", "")
-            reply_kind = classify_reply(last_q, answer, sid)
+            reply_kind = classify_reply(last_q, answer, sid, session)
         if reply_kind == "UNCLEAR":
             if _unclear_retry(session):
                 sessions[sid] = session   # keep the retry count (this path returns early)
@@ -5591,6 +5671,7 @@ def stream_answer(data: dict):
         total_tts_chars = 0
         qgen_model = RUNTIME_CONFIG["qgen_model"]
         input_tokens_est = _estimate_message_tokens(messages, qgen_model)
+        _stream_usage = {}   # filled by stream_llm with the real token usage
         stream_error = False
         _VOICE_ONLY_PATTERNS = ["please answer in english", "answer in english", "speak in english",
                                 "please speak in english", "please respond in english"]
@@ -5651,7 +5732,7 @@ def stream_answer(data: dict):
                 if tts_sentence:
                     pending_tts = (_tts_executor.submit(tts_chunk, tts_sentence), time.time(), tts_sentence)
 
-            for token in stream_llm(messages, temperature=0.7, max_tokens=150):
+            for token in stream_llm(messages, temperature=0.7, max_tokens=150, usage_out=_stream_usage):
                 full_text += token
                 sentence_buffer += token
                 token_hold.append(token)
@@ -5737,8 +5818,8 @@ def stream_answer(data: dict):
             yield evt
 
         llm_ms = round((time.time() - t0_llm) * 1000)
-        # Use actual Bedrock usage if available (includes cache info), else estimate
-        _bu = _last_stream_bedrock_usage if _last_stream_bedrock_usage else {}
+        # Use the real usage from the stream (OpenAI or Bedrock, includes cache info), else estimate
+        _bu = _stream_usage
         input_tokens_est = _bu.get("input_tokens") or input_tokens_est
         output_tokens_est = _bu.get("output_tokens") or _estimate_tokens(full_text, qgen_model)
         _cache_read = _bu.get("cache_read_input_tokens", 0)
@@ -7279,7 +7360,7 @@ def admin_sessions(_=Depends(require_admin)):
 # appended alphabetically — so the admin cost view never silently drops a step.
 _OBS_STEP_ORDER = [
     "LLM_greeting", "LLM_question", "LLM_expected_points", "LLM_tag_classify",
-    "LLM_ai_detect", "LLM_stop_agent", "LLM_evaluation",
+    "LLM_ai_detect", "LLM_reply_check", "LLM_stop_agent", "LLM_stt_fix", "LLM_evaluation",
     "STT", "TTS", "TTS_greeting", "Rekognition",
 ]
 

@@ -1,4 +1,4 @@
-Latest change: suryanaik, 2026-11-28 — recommendation follows the pass mark: a failed interview's `yes`/`strong_yes` becomes `no` (model's pick kept in `model_recommendation`).
+Latest change: suryanaik, 2026-12-02 — booked slot time: `/api/lms/launch` takes optional `slot_start`; the interview ends at slot start + session minutes, so a late start gets only the time left in the slot (refused with `slot_time_over` when under 5 minutes remain).
 
 # LMS Integration
 
@@ -20,13 +20,22 @@ The LMS base URL must be the bare host; the launch path is `/api/lms/launch` (a 
 
 `/api/lms/launch` rejects with 400 `resume_name_mismatch` when the resume's parsed name and the LMS `name` share no word. Words come from `_name_words()` in `main.py`: lower-cased, split on anything that isn't a letter (spaces, dots, hyphens, commas), only words of 2+ letters. So `D.Barhan` matches `DUDEKULA BARHAN` (on "barhan"), while a shared initial alone (`K V Ramana` vs `K V Rao`) does not match.
 
+## Booked slot time (`slot_start`)
+
+Optional form field on `/api/lms/launch`: the booked slot's start, ISO 8601 (`2026-12-02T15:00:00+05:30`) or epoch seconds; an ISO time without a timezone is read as IST.
+
+- The interview ends at `min(slot_start, launch time) + session_minutes` (`session["ends_at"]`, checked by `_should_end_interview` via `_session_ends_at`). Booked 3:00, 30-minute setting, started 3:10 → ends 3:30 (20 minutes). Starting early never gives more than the session minutes.
+- Fewer than 5 minutes of the slot left at launch (`SLOT_MIN_REMAINING_SEC`) → 400 `slot_time_over`. A bad value → 400 `invalid_slot_start`.
+- Without `slot_start` the interview gets the full session minutes from launch, as before.
+- Stored on the session as `slot_start` and `ends_at` (epoch seconds).
+
 ## Interview settings (admin-editable)
 
 Admin panel → Configuration → **Interview Settings**. Stored in `RUNTIME_CONFIG` (`app_config` table, key `runtime`); applies immediately, no restart.
 
 | Key | Default (env) | Range | Effect |
 |---|---|---|---|
-| `session_minutes` | 30 (`SESSION_MAX_DURATION_SEC/60`) | 5–180 | Interview time limit (`_session_max_sec()`), including interviews in progress |
+| `session_minutes` | 30 (`SESSION_MAX_DURATION_SEC/60`) | 5–180 | Interview time limit (`_session_max_sec()`), including interviews in progress; with `slot_start` the limit runs from the slot start |
 | `max_interviews_per_user` | 4 (`MAX_INTERVIEWS_PER_USER`) | 1–100 | Global interview limit (`_default_interview_limit()`); per-student overrides win |
 | `pass_percentage` | 60 (`PASS_PERCENTAGE`) | 1–100 | Scored interview passes when `overall_score × 10 ≥ pass_percentage` |
 
