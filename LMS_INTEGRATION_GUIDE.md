@@ -28,6 +28,7 @@ Content-Type: `multipart/form-data`
 | `email` | string | Yes | Student's email (primary identifier for results) |
 | `domain` | string | No | Interview domain. Default: `physical_design` |
 | `resume` | file | Yes | Student's resume (PDF/DOCX/TXT, max 5MB) |
+| `interview_type` | string | No | `technical` (default) or `hr`. HR has its own length, limit and pass mark |
 | `callback_url` | string | No | URL to receive results after interview completes |
 | `user_voice` | file | No | Voice reference audio for speaker verification (max 10MB) |
 | `user_face` | file | No | Face photo for identity verification (max 5MB, single face) |

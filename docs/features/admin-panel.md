@@ -1,4 +1,4 @@
-Latest change: suryanaik, 2026-12-01 — cost tracking: real OpenAI token usage on the live question path, cached prompt tokens priced at the discounted rate, and the reply check and STT word fix now record their cost (steps `LLM_reply_check`, `LLM_stt_fix`).
+Latest change: suryanaik, 2026-12-17 — HR interviews: "HR" label on session rows, HR settings under Interview Settings.
 
 # Admin Panel
 
@@ -8,7 +8,7 @@ Latest change: suryanaik, 2026-12-01 — cost tracking: real OpenAI token usage 
 
 - Data: `GET /api/admin/sessions` (every session in `active_sessions`, newest first; each row carries `resume.email`).
 - Stat cards (total / active / completed / high risk) count sessions, not students.
-- Table: one row per student, keyed by `resume.email` (trimmed, lower-cased; falls back to candidate name when there is no email). The student row shows name + email, number of interviews, latest domain/level, "N Live" if any interview is running, the latest scored interview's score, total questions and minutes, the highest risk count, and the latest start time.
+- Table: one row per student, keyed by `resume.email` (trimmed, lower-cased; falls back to candidate name when there is no email). The student row shows name + email, number of interviews, latest domain/level, "N Live" if any interview is running, the latest scored technical interview's score, total questions and minutes, the highest risk count, and the latest start time.
 - Clicking a student row toggles the drop-down of that student's interviews (`toggleSessionGroup`, open state kept in `OPEN_SESSION_GROUPS` while the page is open). Each interview row (`sessionRowHtml`) shows the session id, phase, score, questions, duration, risk, trajectory and start date/time; clicking it opens the session detail (`openSessionDetail` → anti-cheat detail view).
 
 ## Curriculum (`sec-curriculum`)
@@ -31,5 +31,5 @@ Latest change: suryanaik, 2026-12-01 — cost tracking: real OpenAI token usage 
 
 ## Other sections touched recently
 
-- Configuration → Interview Settings (`sec-interviewsettings`): session minutes, interviews per student, pass percentage — see `lms-integration.md`.
+- Configuration → Interview Settings (`sec-interviewsettings`): session minutes, interviews per student, pass percentage — see `lms-integration.md`; HR length, limit, pass mark and minimum answers — see `hr-interview.md`.
 - Credits: per-student interview limits, resets and missed LMS slots — see `lms-integration.md`.

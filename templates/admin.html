@@ -953,6 +953,26 @@ textarea::placeholder{color:var(--t4)}
           <input id="is-pass_percentage" type="number" step="1" style="padding:9px 12px;border:1px solid var(--b);border-radius:7px;font-size:13px;background:var(--off);color:var(--t);outline:none">
           <span class="is-hint" data-key="pass_percentage" style="font-weight:400;font-size:11px;color:var(--t3)"></span>
         </label>
+        <div style="border-top:1px solid var(--b);padding-top:14px">
+          <div style="font-size:13px;font-weight:600;color:var(--t)">HR interview</div>
+          <div style="font-size:11px;color:var(--t3)">Counted and scored separately from technical interviews.</div>
+        </div>
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:12px;font-weight:600;color:var(--t)">HR session duration (minutes)
+          <input id="is-hr_session_minutes" type="number" step="1" style="padding:9px 12px;border:1px solid var(--b);border-radius:7px;font-size:13px;background:var(--off);color:var(--t);outline:none">
+          <span class="is-hint" data-key="hr_session_minutes" style="font-weight:400;font-size:11px;color:var(--t3)"></span>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:12px;font-weight:600;color:var(--t)">HR interviews per student
+          <input id="is-hr_max_interviews_per_user" type="number" step="1" style="padding:9px 12px;border:1px solid var(--b);border-radius:7px;font-size:13px;background:var(--off);color:var(--t);outline:none">
+          <span class="is-hint" data-key="hr_max_interviews_per_user" style="font-weight:400;font-size:11px;color:var(--t3)"></span>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:12px;font-weight:600;color:var(--t)">HR pass percentage (%)
+          <input id="is-hr_pass_percentage" type="number" step="1" style="padding:9px 12px;border:1px solid var(--b);border-radius:7px;font-size:13px;background:var(--off);color:var(--t);outline:none">
+          <span class="is-hint" data-key="hr_pass_percentage" style="font-weight:400;font-size:11px;color:var(--t3)"></span>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:12px;font-weight:600;color:var(--t)">HR answers needed for a score
+          <input id="is-hr_min_answers" type="number" step="1" style="padding:9px 12px;border:1px solid var(--b);border-radius:7px;font-size:13px;background:var(--off);color:var(--t);outline:none">
+          <span class="is-hint" data-key="hr_min_answers" style="font-weight:400;font-size:11px;color:var(--t3)"></span>
+        </label>
         <div style="display:flex;align-items:center;gap:12px">
           <button class="btn" onclick="saveInterviewSettings()">Save settings</button>
           <span id="is-status" style="font-size:12px"></span>
@@ -1297,7 +1317,8 @@ function showSection(id, el) {
   if (id === 'curriculum') loadCurriculum();
 }
 
-const IS_KEYS = ['session_minutes', 'max_interviews_per_user', 'pass_percentage'];
+const IS_KEYS = ['session_minutes', 'max_interviews_per_user', 'pass_percentage',
+                 'hr_session_minutes', 'hr_max_interviews_per_user', 'hr_pass_percentage', 'hr_min_answers'];
 
 function setIsStatus(text, color) {
   const el = document.getElementById('is-status');
@@ -2453,7 +2474,8 @@ function renderSessionsTable() {
     const latest = list[0];
     const open = OPEN_SESSION_GROUPS.has(key);
     const live = list.filter(s => s.phase !== 'ended').length;
-    const scored = list.find(s => s.avg_score != null);
+    // The student's score is the latest technical one; HR scores are shown on their own rows.
+    const scored = list.find(s => s.avg_score != null && s.mode !== 'hr');
     const maxRisk = Math.max(...list.map(s => s.signal_count || 0));
     const totalMin = list.reduce((a, s) => a + (s.duration_minutes || 0), 0);
     const email = (latest.resume || {}).email || '';
@@ -2465,7 +2487,7 @@ function renderSessionsTable() {
       <td><span class="chip chip-blue">${escH(latest.domain||'—').replace('_',' ')}</span></td>
       <td style="font-size:11px;color:var(--t3)">${escH(latest.level||'—').replace(/_/g,' ')}</td>
       <td>${live ? `<span class="chip chip-ok">${live} Live</span>` : `<span class="chip chip-gray">Ended</span>`}</td>
-      <td title="Latest scored interview">${scoreCell(scored ? scored.avg_score : null)}</td>
+      <td title="Latest scored technical interview">${scoreCell(scored ? scored.avg_score : null)}</td>
       <td class="mono">${list.reduce((a, s) => a + (s.turn || 0), 0)}</td>
       <td class="mono" style="color:var(--t3)">${totalMin ? Math.floor(totalMin) + ' min' : '—'}</td>
       <td>${maxRisk >= 7 ? `<span class="chip chip-red">CRITICAL ${maxRisk}</span>` : maxRisk >= 4 ? `<span class="chip chip-warn">${maxRisk}</span>` : `<span class="chip chip-ok">${maxRisk}</span>`}</td>
@@ -2475,6 +2497,11 @@ function renderSessionsTable() {
     if (open) rows.push(...list.map(sessionRowHtml));
   });
   tbody.innerHTML = rows.join('');
+}
+
+// HR interviews are marked; technical ones stay unlabelled.
+function hrChip(s) {
+  return s.mode === 'hr' ? ` <span class="chip chip-warn">HR</span>` : '';
 }
 
 function sessionRowHtml(s) {
@@ -2490,7 +2517,7 @@ function sessionRowHtml(s) {
     const started    = s.started_at ? new Date(s.started_at*1000).toLocaleString() : '—';
     const duration   = s.duration_minutes ? `${Math.floor(s.duration_minutes)} min` : (s.phase === 'ended' ? '—' : 'In progress');
     return `<tr class="grp-child" onclick="openSessionDetail('${s.session_id}')">
-      <td style="font-weight:500;font-size:12px;color:var(--t2)">${escH(s.session_id.slice(0,8))}</td>
+      <td style="font-weight:500;font-size:12px;color:var(--t2)">${escH(s.session_id.slice(0,8))}${hrChip(s)}</td>
       <td><span class="chip chip-blue">${escH(s.domain||'—').replace('_',' ')}</span></td>
       <td style="font-size:11px;color:var(--t3)">${escH(s.level||'—').replace(/_/g,' ')}</td>
       <td>${phase_chip}</td>
@@ -2522,7 +2549,7 @@ async function loadAcList() {
                         s.signal_count >= 4 ? `<span class="chip chip-warn">Moderate</span>` :
                         `<span class="chip chip-ok">Clean</span>`;
       return `<tr onclick="loadAcDetail('${s.session_id}')">
-        <td style="font-weight:500">${escH(s.candidate_name||'—')}</td>
+        <td style="font-weight:500">${escH(s.candidate_name||'—')}${hrChip(s)}</td>
         <td><span class="chip chip-blue">${escH(s.domain||'—').replace('_',' ')}</span></td>
         <td class="mono" style="font-weight:500">${s.avg_score||'—'}</td>
         <td class="mono">${s.signal_count}</td>
@@ -3245,7 +3272,7 @@ async function loadRevList() {
     tbody.innerHTML = completed.map(s => {
       const reviews_done = 0; // will be fetched on open
       return `<tr onclick="openRevForm('${s.session_id}')">
-        <td style="font-weight:500">${escH(s.candidate_name||'—')}</td>
+        <td style="font-weight:500">${escH(s.candidate_name||'—')}${hrChip(s)}</td>
         <td><span class="chip chip-blue">${escH(s.domain||'—').replace('_',' ')}</span></td>
         <td class="mono" style="font-weight:500;color:${s.avg_score>=70?'var(--green)':s.avg_score>=50?'var(--amber)':'var(--red)'}">${s.avg_score||'—'}</td>
         <td class="mono">${s.turn||0}</td>

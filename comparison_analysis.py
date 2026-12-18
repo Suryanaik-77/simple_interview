@@ -321,7 +321,8 @@ def _generate_comparison_insights(
 {topic_score_summary}
 """
 
-    prompt = f"""You are an expert technical interviewer analyzing a candidate's progress across multiple interviews.
+    interviewer = "HR" if current_session.get("mode") == "hr" else "technical"
+    prompt = f"""You are an expert {interviewer} interviewer analyzing a candidate's progress across multiple interviews.
 
 **Previous Interview (Date: {previous_session.get('date', 'Unknown')}):**
 - Domain: {previous_session.get('domain', 'Unknown')}
@@ -370,7 +371,7 @@ Format your response as JSON with the following structure:
         response = openai_client.chat.completions.create(
             model=model,
             messages=[
-                {"role": "system", "content": "You are an expert technical interviewer providing detailed, actionable feedback."},
+                {"role": "system", "content": f"You are an expert {interviewer} interviewer providing detailed, actionable feedback."},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.3,

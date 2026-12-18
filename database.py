@@ -1089,6 +1089,7 @@ _USAGE_SQL = f"""
       (SELECT COUNT(*) FROM candidate_history h
         WHERE {_KEY.format(col='h.email')} = q.email
           AND COALESCE((h.session_summary->>'answered')::int, (h.session_summary->>'turns')::int, 0) >= 1
+          AND COALESCE(h.session_summary->>'mode', '') <> 'hr'
           AND (q.reset_at IS NULL OR h.created_at > q.reset_at)) AS interviews,
       (SELECT COUNT(*) FROM interview_quota_consumptions c
         WHERE c.email = q.email
@@ -1119,6 +1120,30 @@ def get_interview_usage(email):
                 return (interviews or 0) + (missed or 0), limit_override
     except Exception as e:
         log.error(f"[DB] get_interview_usage failed: {e}")
+        return 0, None
+
+
+def get_hr_interview_usage(email):
+    """(used, limit_override) for HR interviews: HR interviews with >=1 answer since the student's
+    last reset, and the per-student HR limit (None = global default). Counted apart from the above."""
+    if not _db_available:
+        return 0, None
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"""
+                    SELECT (SELECT COUNT(*) FROM candidate_history h
+                    WHERE {_KEY.format(col='h.email')} = %s AND h.session_summary->>'mode' = 'hr'
+                      AND COALESCE((h.session_summary->>'answered')::int, 0) >= 1
+                      AND h.created_at > COALESCE((SELECT MAX(u.interviews_reset_at) FROM user_interview_quota u
+                                                   WHERE {_KEY.format(col='u.email')} = %s), '-infinity')),
+                           (SELECT u.max_hr_interviews FROM user_interview_quota u
+                             WHERE {_KEY.format(col='u.email')} = %s ORDER BY u.updated_at DESC LIMIT 1)
+                """, (email, email, email))
+                used, limit_override = cur.fetchone()
+                return used or 0, limit_override
+    except Exception as e:
+        log.error(f"[DB] get_hr_interview_usage failed: {e}")
         return 0, None
 
 
@@ -1168,16 +1193,16 @@ def admin_reset_interviews(email):
         return False
 
 
-def admin_set_interview_limit(email, max_interviews):
-    """Set a per-student limit; None clears it back to the global default."""
+def admin_set_interview_limit(email, max_interviews, hr=False):
+    """Set a per-student limit (hr=True: the HR interview limit); None clears it back to the global default."""
     if not _db_available:
         return False
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
-                _upsert_quota_row(cur, email, "max_interviews", "%s", (max_interviews,))
+                _upsert_quota_row(cur, email, "max_hr_interviews" if hr else "max_interviews", "%s", (max_interviews,))
                 conn.commit()
-                log.info(f"[Limit] Admin set interview limit for {email} to {max_interviews}")
+                log.info(f"[Limit] Admin set {'HR ' if hr else ''}interview limit for {email} to {max_interviews}")
                 return True
     except Exception as e:
         log.error(f"[DB] admin_set_interview_limit failed: {e}")

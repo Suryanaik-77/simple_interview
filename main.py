@@ -168,6 +168,7 @@ import redis_cache
 redis_cache.init_cache()
 
 import comparison_analysis
+import hr_interview
 
 # Shared runtime config (LLM/TTS/STT). With multiple workers, an admin edit only
 # mutates one worker's RUNTIME_CONFIG dict. Postgres holds the durable, shared copy
@@ -439,6 +440,7 @@ def save_candidate_session(session):
         "session_id": session["id"],
         "date": datetime.now(tz=timezone.utc).isoformat(),
         "domain": session.get("resume", {}).get("domain", ""),
+        "mode": session.get("mode", "mock"),   # "hr" = HR interview: own limit and question memory
         "turns": session.get("turn", 0),
         "answered": _count_answered(session),
         "topics_asked": topics_asked,
@@ -477,7 +479,7 @@ def _generate_comparison_async(session, email):
     def _worker():
         try:
             # Get previous sessions
-            previous_sessions = get_candidate_previous(email)
+            previous_sessions = get_candidate_previous(email, session.get("mode", "mock"))
             # Filter out current session
             previous_sessions = [s for s in previous_sessions if s.get("session_id") != session["id"]]
 
@@ -509,18 +511,18 @@ def _generate_comparison_async(session, email):
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def get_candidate_previous(email: str) -> list[dict]:
-    """Get previous sessions for a returning candidate (oldest first)."""
-    if database.is_available():
-        return database.get_candidate_history(email)
-    return candidate_history.get(email, [])
+def get_candidate_previous(email: str, mode: str = "mock") -> list[dict]:
+    """Previous sessions of a returning candidate (oldest first). HR and technical interviews
+    are kept apart: mode="hr" gives only HR interviews, anything else only technical ones."""
+    history = database.get_candidate_history(email) if database.is_available() else candidate_history.get(email, [])
+    return [ps for ps in history if hr_interview.is_hr(ps) == (mode == hr_interview.MODE)]
 
 
-def _answered_previous(email: str) -> list[dict]:
+def _answered_previous(email: str, mode: str = "mock") -> list[dict]:
     """Earlier interviews that had at least one answer. 0-answer interviews (left at the
     greeting) are skipped for question memory and interview numbering — counting them
     pushed real interviews out of the memory window."""
-    return [ps for ps in get_candidate_previous(email)
+    return [ps for ps in get_candidate_previous(email, mode)
             if (ps.get("answered", ps.get("turns", 0)) or 0) > 0]
 
 
@@ -875,6 +877,7 @@ def _obs_entry(step: str, model: str, latency_ms: int, status: str = "success",
 END_MESSAGES = {
     "manual": "The interview was ended by the student.",
     "time_limit": "The interview ended because the time limit was reached.",
+    "completed": "The interview was completed.",
     "llm_decision": "The interviewer completed the interview.",
     "stop_agent": "The interviewer completed the interview.",
     "hard_max": "The interview ended because the maximum length was reached.",
@@ -1421,6 +1424,8 @@ def classify_reply(question: str, answer: str, sid: str = "", session: dict | No
     Only short replies go to the LLM (RUNTIME_CONFIG reply_model, default gpt-4.1-mini); a
     long reply is an answer. Falls back to the phrase rules on error or timeout."""
     a = (answer or "").strip()
+    if a and hr_interview.is_hr(session) and hr_interview.on_closing_question(session):
+        return "ANSWER"   # any reply to the closing question ends the HR interview
     if a and _is_foreign_script(a):   # speech-to-text came back in another language
         log.info(f"[ReplyCheck] {sid[:8]} UNCLEAR (non-English script) | \"{a[:60]}\"")
         return "UNCLEAR"
@@ -1964,8 +1969,8 @@ def generate_expected_points(question: str, domain: str, level: str, session: di
     with a weight (core = essential, extra = nice-to-have). Stored on the conversation
     entry so the next turn can (a) steer follow-ups toward MISSING CORE points only and
     (b) give the evaluator an explicit importance-weighted reference set."""
-    if not question or _is_pause_prompt(question):
-        return
+    if not question or _is_pause_prompt(question) or hr_interview.is_hr(session):
+        return   # HR answers have no technical key points
     # Skip greetings / non-technical questions
     q_lower = question.lower()
     if any(phrase in q_lower for phrase in ["tell me about yourself", "introduce yourself",
@@ -2032,8 +2037,8 @@ def classify_question_tags(session, question: str):
     Runs OFF the hot path (like expected-points) so it never delays the question the
     candidate hears. Writes the flags onto the conversation entry and persists them,
     so the next turn's steering can read them."""
-    if not question or _is_pause_prompt(question):
-        return
+    if not question or _is_pause_prompt(question) or hr_interview.is_hr(session):
+        return   # HR: follow-up and category are set when the question is stored
     conv = session.get("conversation", [])
     idx = next((i for i in range(len(conv) - 1, -1, -1)
                 if conv[i].get("question") == question), None)
@@ -2217,6 +2222,10 @@ def _new_question_entry(session, question, target, followup_nudge) -> dict:
         entry["target_subtopic"] = target
     if followup_nudge:
         entry["followup_requested"] = True
+    if hr_interview.is_hr(session):
+        entry["is_followup"] = bool(followup_nudge)
+        if hr_interview.is_unscored(target):
+            entry["unscored"] = True
     return entry
 
 
@@ -2403,8 +2412,44 @@ def _target_directive(session, target: str, level: str, n_main: int, qtype: str 
             "sub-topic, and do not repeat anything in QUESTIONS ALREADY ASKED or CONCEPTS ALREADY COVERED.")
 
 
+def _build_hr_prompt(session):
+    """HR interview turn: a follow-up when the last answer needs one, else the next planned question."""
+    email = session.get("resume", {}).get("email", "")
+    prev = _answered_previous(email, hr_interview.MODE) if email else []
+    session["_prev_questions_cache"] = _previous_questions(prev, session.get("id", ""))
+    session["_prev_concepts_cache"] = []
+    session.pop("_target_this_turn", None)
+    ends_at = _session_ends_at(session)
+    left = ends_at - time.time()
+    missing = ""
+    if hr_interview.wants_followup(session, left):
+        last = session["conversation"][-1]
+        try:
+            t0 = time.time()
+            raw, usage = call_llm(hr_interview.followup_messages(last["question"], last["answer"]),
+                                  model_id=hr_interview.FOLLOWUP_MODEL, temperature=0, max_tokens=60)
+            session.setdefault("obs_log", []).append(
+                _obs_entry("LLM_followup_check", hr_interview.FOLLOWUP_MODEL, round((time.time() - t0) * 1000),
+                           input_tokens=usage.get("input_tokens", 0), output_tokens=usage.get("output_tokens", 0),
+                           cost_usd=usage.get("cost_usd", 0.0)))
+            missing = hr_interview.parse_followup(raw)
+        except Exception as e:
+            log.warning(f"[HR] follow-up check failed, moving on: {e}")
+    target = ""
+    if not missing:
+        target = hr_interview.pick_target(session, prev, left, ends_at - session.get("started_at", 0))
+        session["_target_this_turn"] = target
+        if hr_interview.is_unscored(target):   # the closing question is the same every time: not a repeat
+            session["_prev_questions_cache"] = []
+    log.info(f"[HR] {str(session.get('id', ''))[:8]} next: {'follow-up on ' + missing if missing else target}")
+    return (hr_interview.build_messages(session, session["_prev_questions_cache"], target),
+            hr_interview.followup_nudge(missing) if missing else None)
+
+
 def build_interview_prompt(session):
     """Build prompt by loading the right file for level + domain, then appending candidate info."""
+    if hr_interview.is_hr(session):
+        return _build_hr_prompt(session)
     resume = session.get("resume", {})
     history = session.get("conversation", [])
 
@@ -2941,6 +2986,11 @@ INTERVIEW_SETTINGS = {
     "session_minutes": (SESSION_MAX_DURATION_SEC // 60, 5, 180),
     "max_interviews_per_user": (MAX_INTERVIEWS_PER_USER, 1, 100),
     "pass_percentage": (PASS_PERCENTAGE, 1, 100),
+    # HR interview (session mode "hr")
+    "hr_session_minutes": (15, 5, 60),
+    "hr_max_interviews_per_user": (1, 1, 100),   # free HR interviews; the LMS raises one student's limit after payment
+    "hr_pass_percentage": (50, 1, 100),
+    "hr_min_answers": (6, 1, 12),
 }
 
 
@@ -2948,8 +2998,13 @@ def _setting(key) -> int:
     return int(RUNTIME_CONFIG.get(key, INTERVIEW_SETTINGS[key][0]))
 
 
-def _session_max_sec() -> int:
-    return _setting("session_minutes") * 60
+def _session_max_sec(mode: str = "mock") -> int:
+    return _setting("hr_session_minutes" if mode == hr_interview.MODE else "session_minutes") * 60
+
+
+def _min_answers(session) -> int:
+    """Main answers an interview needs before it is scored."""
+    return _setting("hr_min_answers") if hr_interview.is_hr(session) else MIN_ANSWERS_FOR_EVAL
 
 
 def _default_interview_limit() -> int:
@@ -2961,12 +3016,22 @@ def _norm_email(email) -> str:
     return (email or "").strip().lower()
 
 
-def _interview_usage(email) -> tuple[int, int]:
+def _interview_usage(email, mode: str = "mock") -> tuple[int, int]:
     """(used, limit) for a student — per-student limit if an admin set one, else the global default.
-    used = interviews with ≥1 answer + recorded missed slots, since the last reset."""
+    used = interviews with ≥1 answer + recorded missed slots, since the last reset.
+    HR interviews are counted apart, against their own setting."""
+    if mode == hr_interview.MODE:
+        used, override = database.get_hr_interview_usage(_norm_email(email))
+        return used, override if override is not None else _setting("hr_max_interviews_per_user")
     used, override = database.get_interview_usage(_norm_email(email))
     return used, (override if override is not None else _default_interview_limit())
 NO_RESPONSE_TIMEOUT_SEC = int(os.getenv("NO_RESPONSE_TIMEOUT_SEC", "300"))    # 5 minutes
+
+
+def _parse_interview_type(value: str) -> str:
+    """LMS interview_type → session mode: technical (or empty) = "mock", hr = "hr", else ''."""
+    return {"": "mock", "technical": "mock", "hr": hr_interview.MODE}.get((value or "").strip().lower(), "")
+
 
 SLOT_MIN_REMAINING_SEC = 5 * 60   # a late start with less than this left is refused at launch
 
@@ -2990,10 +3055,12 @@ def _session_ends_at(session) -> float:
     (a late start only gets the time left in the slot), else started_at + session minutes."""
     if session.get("ends_at"):
         return session["ends_at"]
-    return session.get("started_at", 0) + _session_max_sec()
+    return session.get("started_at", 0) + _session_max_sec(session.get("mode", "mock"))
 
 
 def _should_end_interview(session) -> tuple[bool, str]:
+    if hr_interview.is_hr(session) and hr_interview.closing_answered(session):
+        return True, hr_interview.CLOSING_MESSAGE
     started = session.get("started_at", 0)
     if started and time.time() > _session_ends_at(session):
         return True, "We've run out of time. Thank you for your time."
@@ -3002,6 +3069,12 @@ def _should_end_interview(session) -> tuple[bool, str]:
         if elapsed > NO_RESPONSE_TIMEOUT_SEC:
             return True, "It looks like you haven't been able to respond. The interview will end now. You can retry when you're ready."
     return False, ""
+
+
+def _auto_end_reason(session) -> str:
+    """end_reason when _should_end_interview ended it: an HR interview that reached its closing
+    question is "completed"; everything else ran out of time."""
+    return "completed" if hr_interview.is_hr(session) and hr_interview.closing_answered(session) else "time_limit"
 
 
 # ── Domain-mismatch start gate ─────────────────────────────────────────────
@@ -3064,12 +3137,12 @@ def _count_answered(session) -> int:
     (progress shown to the browser/LMS and the eval gate). Follow-ups are part of
     their parent question, so they don't count as separate answered questions."""
     return sum(1 for e in session.get("conversation", [])
-               if (e.get("answer") or "").strip() and not e.get("is_followup"))
+               if (e.get("answer") or "").strip() and not e.get("is_followup") and not e.get("unscored"))
 
 
 def _progress(session) -> dict:
     """Main-question progress sent to the browser/LMS — follow-ups count with their parent."""
-    return {"answered_questions": _count_answered(session), "min_questions": MIN_ANSWERS_FOR_EVAL}
+    return {"answered_questions": _count_answered(session), "min_questions": _min_answers(session)}
 
 
 # ── Candidate Behavior Guard ───────────────────────────────────────────
@@ -3351,7 +3424,7 @@ def generate_question(session, candidate_answer: str, no_response: bool = False)
     # Check auto-end
     should_end, end_msg = _should_end_interview(session)
     if should_end:
-        _end_interview(session, reason="time_limit")
+        _end_interview(session, reason=_auto_end_reason(session))
         return {"question": end_msg, "should_end": True}
 
     # Build prompt with pacing + topic context
@@ -3371,6 +3444,8 @@ def generate_question(session, candidate_answer: str, no_response: bool = False)
     pacing += ("\nKeep it short and conversational: a brief acknowledgement, then ONE clear question. "
                    "A scenario may add one short setup sentence. Never stack multiple questions or a long "
                    "multi-part setup into one turn.")
+    if hr_interview.is_hr(session):
+        pacing = hr_interview.PACING
     messages.append({"role": "user", "content": llm_answer + pacing})
 
     if followup_nudge:
@@ -3418,9 +3493,11 @@ def generate_question(session, candidate_answer: str, no_response: bool = False)
                      cache_write_tokens=usage.get("cache_creation_input_tokens", 0))
 
     # Check behavior tags from LLM
+    if hr_interview.is_hr(session):
+        question = hr_interview.mark_abuse(question)
     if "[PERSONAL]" in question and ANTICHEAT_FEATURES.get("behavior_guard", {}).get("enabled", True):
         reply = question.replace("[PERSONAL]", "").replace("[FOLLOWUP]", "").strip()
-        session["conversation"].append({"question": reply, "answer": None, "turn": turn})
+        session["conversation"].append({"question": reply, "answer": None, "turn": session["turn"]})
         session["turn"] += 1
         session.setdefault("obs_log", []).append(obs)
         return {"question": reply, "should_end": False, "llm_ms": llm_ms}
@@ -3428,7 +3505,7 @@ def generate_question(session, candidate_answer: str, no_response: bool = False)
     if "[ABUSIVE]" in question and ANTICHEAT_FEATURES.get("behavior_guard", {}).get("enabled", True):
         reply = question.replace("[ABUSIVE]", "").replace("[FOLLOWUP]", "").strip()
         _end_interview(session, reason="abusive_behavior")
-        session["conversation"].append({"question": reply, "answer": None, "turn": turn})
+        session["conversation"].append({"question": reply, "answer": None, "turn": session["turn"]})
         session.setdefault("obs_log", []).append(obs)
         if ANTICHEAT_FEATURES.get("abuse_email_alert", {}).get("enabled", True):
             threading.Thread(target=send_abuse_email, args=(session, candidate_answer), daemon=True).start()
@@ -3502,7 +3579,8 @@ def generate_greeting(session) -> str:
     """Let the LLM generate a natural opening based on candidate context."""
     resume = session.get("resume", {})
     email = resume.get("email", "")
-    prev_sessions = get_candidate_previous(email) if email else []
+    prev_sessions = get_candidate_previous(email, session.get("mode", "mock")) if email else []
+    hr = hr_interview.is_hr(session)
 
     from datetime import datetime, timezone, timedelta
     ist = timezone(timedelta(hours=5, minutes=30))
@@ -3524,7 +3602,8 @@ def generate_greeting(session) -> str:
     if prev_greetings:
         no_repeat = "\n\nDo NOT repeat or rephrase these previous greetings:\n" + "\n".join(f'- "{g}"' for g in prev_greetings) + "\nSay something COMPLETELY different this time."
 
-    context = f"""Generate a short opening greeting for a technical interview.
+    hr_rule = "\n- Say in a few words that this is the HR round" if hr else ""
+    context = f"""Generate a short opening greeting for {"an HR interview" if hr else "a technical interview"}.
 
 Your name: Sia
 Time: {time_of_day}
@@ -3540,7 +3619,7 @@ Rules:
 - Do NOT ask technical questions yet
 - Do NOT mention domain, scoring, or evaluation
 - If returning: acknowledge they're back, don't reveal previous scores
-- Sound like a real person, not a script{no_repeat}"""
+- Sound like a real person, not a script{hr_rule}{no_repeat}"""
 
     try:
         t0_greet = time.time()
@@ -3782,7 +3861,9 @@ def _build_eval_transcript(session, max_chars: int = 25000) -> str:
             continue
         n += 1
         a = (e.get("answer") or "").strip()
-        if e.get("is_followup") and last_main_q > 0:
+        if e.get("unscored"):
+            lines.append(f"[Q{n}] [NOT SCORED] {q}")
+        elif e.get("is_followup") and last_main_q > 0:
             lines.append(f"[Q{n}] [FOLLOWUP_OF Q{last_main_q}] {q}")
             groups.setdefault(last_main_q, []).append(n)
         else:
@@ -3882,6 +3963,13 @@ def _enforce_followup_grouping(session, per_question: list) -> list:
     return per_question
 
 
+def _drop_unscored(session, per_question: list) -> list:
+    """Remove entries for questions that must not count (HR: location, salary, closing)."""
+    asked = [e for e in session.get("conversation", []) if (e.get("question") or "").strip()]
+    skip = {n for n, e in enumerate(asked, 1) if e.get("unscored")}
+    return [p for p in per_question or [] if p.get("q") not in skip] if skip else per_question
+
+
 _eval_locks = {}  # per-session locks to prevent duplicate evaluation
 
 def _score_percentage(result: dict) -> int:
@@ -3951,23 +4039,24 @@ def evaluate_interview(session) -> dict:
             return existing
 
         answered = _count_answered(session)
-        if answered < MIN_ANSWERS_FOR_EVAL:
+        hr, min_answers = hr_interview.is_hr(session), _min_answers(session)
+        if answered < min_answers:
             result = {"status": "skipped", "answered": answered,
-                      "min_questions": MIN_ANSWERS_FOR_EVAL,
-                      "reason": f"only {answered} answered (need {MIN_ANSWERS_FOR_EVAL})",
-                      "summary": (f"Not scored: {answered} of the required {MIN_ANSWERS_FOR_EVAL} "
+                      "min_questions": min_answers,
+                      "reason": f"only {answered} answered (need {min_answers})",
+                      "summary": (f"Not scored: {answered} of the required {min_answers} "
                                   f"main questions were answered. This result is final.")}
             session["evaluation"] = result
             if database.is_available():
                 database.save_session_evaluation(sid, result)
                 redis_cache.delete_session(sid)
-            log.info(f"[Eval] Skipped {sid[:8]} — {answered}/{MIN_ANSWERS_FOR_EVAL} answered")
+            log.info(f"[Eval] Skipped {sid[:8]} — {answered}/{min_answers} answered")
             return result
 
         resume = session.get("resume", {})
         level = resume.get("level", "trained_fresher")
         prompt = _fill_eval_prompt(
-            get_eval_prompt(level),
+            hr_interview.eval_prompt(_EVAL_JSON_SCHEMA) if hr else get_eval_prompt(level),
             name=resume.get("candidate_name", "Candidate"),
             domain=str(resume.get("domain", "VLSI")).replace("_", " "),
             level=level.replace("_", " "),
@@ -3976,7 +4065,8 @@ def evaluate_interview(session) -> dict:
             transcript="{transcript}",
         )
         # Score from a copy with misheard technical words fixed; the stored transcript is unchanged.
-        fixed_conv, stt_fixes = _stt_corrected_conversation(session)
+        # (technical terms don't affect an HR score, so HR skips that call)
+        fixed_conv, stt_fixes = (session.get("conversation", []), []) if hr else _stt_corrected_conversation(session)
         transcript = _build_eval_transcript({**session, "conversation": fixed_conv})
         prompt = prompt.replace("{transcript}", transcript, 1)
 
@@ -4000,6 +4090,7 @@ def evaluate_interview(session) -> dict:
         parsed = safe_json(raw) or {}
         if parsed:
             parsed["per_question"] = _enforce_followup_grouping(session, parsed.get("per_question", []))
+            parsed["per_question"] = _drop_unscored(session, parsed["per_question"])
             _sanity_check_eval(parsed, sid)
         result = {
             "status": "done",
@@ -4026,7 +4117,7 @@ def evaluate_interview(session) -> dict:
                 # The model's own whole-number judgement is kept for reference.
                 result["model_overall_score"] = result.get("overall_score")
                 result["overall_score"] = score_pct / 10
-                pass_pct = _setting("pass_percentage")
+                pass_pct = _setting("hr_pass_percentage" if hr else "pass_percentage")
                 result.update(score_percentage=score_pct, pass_percentage=pass_pct,
                               passed=score_pct >= pass_pct)
                 # A fail can never be a hire recommendation (the model judges it on its own,
@@ -4153,7 +4244,7 @@ def _stale_session_sweeper():
                     database.save_active_session(sid, data)
                     log.info(f"[StaleSweep] Ended {sid[:8]} ({name}, turn {turns}, "
                              f"runtime {data['duration_minutes']}min)")
-                    run_eval = turns >= MIN_ANSWERS_FOR_EVAL
+                    run_eval = turns >= _min_answers(data)
                     if run_eval or _count_answered(data) >= 1:
                         threading.Thread(target=_finish_stale_session, args=(data, run_eval),
                                          daemon=True).start()
@@ -4593,6 +4684,7 @@ async def lms_launch(
     callback_url: str = Form(""),
     batch_name: str = Form(""),
     slot_start: str = Form(""),
+    interview_type: str = Form("technical"),
 ):
     """LMS calls this to create a session and return the interview URL.
 
@@ -4618,6 +4710,8 @@ async def lms_launch(
       seconds; no timezone = IST). The interview ends at slot_start + session minutes, so a
       student who starts 10 minutes late in a 30-minute slot gets 20 minutes. Refused when
       fewer than 5 minutes of the slot are left. Without it: the full session minutes.
+    - interview_type: "technical" (default) or "hr". An HR interview has its own length, limit
+      and pass mark (admin settings) and is stored with mode "hr".
 
     Each part must be sent as a multipart FILE part with a filename. A plain form
     field containing base64 is rejected as "Expected UploadFile, received: str".
@@ -4626,7 +4720,12 @@ async def lms_launch(
     if not LMS_API_KEY or api_key != LMS_API_KEY:
         _launch_reject(401, "invalid_api_key", "Invalid or missing API key.")
 
-    interview_count, interview_limit = _interview_usage(email)
+    mode = _parse_interview_type(interview_type)
+    if not mode:
+        _launch_reject(400, "invalid_interview_type",
+                       f"interview_type '{interview_type}' is not valid. Use 'technical' or 'hr'.")
+
+    interview_count, interview_limit = _interview_usage(email, mode)
     if interview_count >= interview_limit:
         _launch_reject(403, "interview_limit_reached",
                        f"Interview limit reached. User has completed {interview_count} of "
@@ -4642,7 +4741,7 @@ async def lms_launch(
     ends_at = None
     if slot_ts is not None:
         # never longer than the session minutes (an early start gets the normal length)
-        ends_at = min(slot_ts, now) + _session_max_sec()
+        ends_at = min(slot_ts, now) + _session_max_sec(mode)
         if ends_at - now < SLOT_MIN_REMAINING_SEC:
             _launch_reject(400, "slot_time_over",
                            f"This interview slot has {max(0, int((ends_at - now) // 60))} minutes left, "
@@ -4782,7 +4881,7 @@ async def lms_launch(
 
     sid = secrets.token_hex(8)
     session = {
-        "id": sid, "mode": "mock", "resume": parsed, "phase": "greeting",
+        "id": sid, "mode": mode, "resume": parsed, "phase": "greeting",
         "turn": 0, "conversation": [], "started_at": time.time(),
         "difficulty_level": 1, "lms_source": True,
         "batch_name": batch_name.strip(),
@@ -4820,7 +4919,7 @@ async def lms_launch(
     scheme = request.headers.get("x-forwarded-proto", "https")
     launch_url = f"{scheme}://{host}/interview?session_id={sid}"
 
-    log.info(f"[LMS] Launch session {sid[:8]} for {name} ({email}), domain={domain}, "
+    log.info(f"[LMS] Launch session {sid[:8]} for {name} ({email}), domain={domain}, mode={mode}, "
              f"batch={batch_name!r} — face + voice references registered")
 
     # If request wants JSON (API call), return JSON; otherwise redirect to the interview
@@ -4828,6 +4927,7 @@ async def lms_launch(
     if "application/json" in accept:
         return {
             "session_id": sid, "launch_url": launch_url, "resume": parsed,
+            "interview_type": "hr" if mode == hr_interview.MODE else "technical",
             "interview_number": interview_count + 1,
             "max_interviews": interview_limit,
             "interviews_remaining": interview_limit - interview_count - 1,
@@ -5041,7 +5141,7 @@ async def create_session_endpoint(
 
     user_email = resume.get("email")
     if user_email:
-        interview_count, interview_limit = _interview_usage(user_email)
+        interview_count, interview_limit = _interview_usage(user_email, mode)
         if interview_count >= interview_limit:
             raise HTTPException(403, f"Interview limit reached. You have completed {interview_count} of {interview_limit} allowed interviews.")
 
@@ -5610,7 +5710,7 @@ def stream_answer(data: dict):
         # Check auto-end
         should_end, end_msg = _should_end_interview(session)
         if should_end:
-            _end_interview(session, reason="time_limit")
+            _end_interview(session, reason=_auto_end_reason(session))
             audio_bytes = tts_chunk(end_msg)
             sessions[sid] = session
             _evaluate_async(session)  # hard-limit end returns early — evaluate here too
@@ -5657,6 +5757,8 @@ def stream_answer(data: dict):
         pacing += ("\nKeep it short and conversational: a brief acknowledgement, then ONE clear question. "
                    "A scenario may add one short setup sentence. Never stack multiple questions or a long "
                    "multi-part setup into one turn.")
+        if hr_interview.is_hr(session):   # the HR prompt already names the one question to ask
+            pacing = hr_interview.PACING
         messages.append({"role": "user", "content": answer + pacing})
         if followup_nudge:
             messages.append({"role": "system", "content": followup_nudge})
@@ -5844,6 +5946,8 @@ def stream_answer(data: dict):
 
         # Check behavior tags
         is_end = False
+        if hr_interview.is_hr(session):
+            question = hr_interview.mark_abuse(question)
         if "[PERSONAL]" in question and ANTICHEAT_FEATURES.get("behavior_guard", {}).get("enabled", True):
             question = question.replace("[PERSONAL]", "").strip()
         elif "[ABUSIVE]" in question and ANTICHEAT_FEATURES.get("behavior_guard", {}).get("enabled", True):
@@ -6031,7 +6135,7 @@ def generate_report(data: dict):
                 "turns": session.get("turn", 0), "candidate": candidate,
                 "scores": {"status": "skipped",
                            "answered": evaluation.get("answered", 0),
-                           "min_questions": MIN_ANSWERS_FOR_EVAL,
+                           "min_questions": _min_answers(session),
                            "reason": evaluation.get("reason", "")}}
 
     if status == "error":
@@ -6208,7 +6312,7 @@ def get_comparison_public(data: dict):
             "message": "Session does not have candidate email"
         }
 
-    previous_sessions = get_candidate_previous(email)
+    previous_sessions = get_candidate_previous(email, session.get("mode", "mock"))
     previous_sessions = [s for s in previous_sessions if s.get("session_id") != sid]
 
     if not previous_sessions:
@@ -6328,14 +6432,17 @@ async def sim_ai_done(data: dict):
 # ── LMS Integration API ────────────────────────────────────────────────────
 
 @app.get("/api/lms/quota")
-def get_lms_quota(request: Request, email: str = None):
-    """GET user's interview quota — now based on interview count, not minutes."""
+def get_lms_quota(request: Request, email: str = None, interview_type: str = "technical"):
+    """GET user's interview quota (interview count). interview_type: technical (default) or hr."""
     api_key = request.headers.get("X-API-Key", "")
     if not LMS_API_KEY or api_key != LMS_API_KEY:
         raise HTTPException(401, "Invalid or missing API key.")
     if not email:
         raise HTTPException(400, "email parameter is required")
-    interview_count, interview_limit = _interview_usage(email)
+    mode = _parse_interview_type(interview_type)
+    if not mode:
+        raise HTTPException(400, "interview_type must be 'technical' or 'hr'")
+    interview_count, interview_limit = _interview_usage(email, mode)
     return {
         "ok": True,
         "email": email,
@@ -6457,7 +6564,7 @@ def get_lms_batch_summary(batch_name: str = None):
                         ROUND(AVG(overall_score)::numeric, 2) AS avg_score,
                         ROUND(AVG(communication_score)::numeric, 2) AS avg_communication
                     FROM lms_interview_results
-                    WHERE batch_name != ''
+                    WHERE batch_name != '' AND COALESCE(mode, '') <> 'hr'
                 """
                 params = []
                 if batch_name:
@@ -6473,7 +6580,7 @@ def get_lms_batch_summary(batch_name: str = None):
                            overall_score, communication_score, grade, eval_status,
                            verdict, started_at, completed_at
                     FROM lms_interview_results
-                    WHERE batch_name != ''
+                    WHERE batch_name != '' AND COALESCE(mode, '') <> 'hr'
                 """
                 params2 = []
                 if batch_name:
@@ -7084,7 +7191,7 @@ async def get_interview_settings(_=Depends(require_admin)):
 
 @app.post("/api/admin/interview-settings")
 async def save_interview_settings(data: dict, _=Depends(require_admin)):
-    """Any subset of session_minutes, max_interviews_per_user, pass_percentage (whole numbers)."""
+    """Any subset of the INTERVIEW_SETTINGS keys (whole numbers)."""
     _sync_runtime_config()
     updates = {}
     for key, value in data.items():
@@ -7170,9 +7277,10 @@ async def admin_curriculum_reset(data: dict, user=Depends(require_admin)):
     return {"ok": True, "points": curriculum.key_points(sid)}
 
 
-def _interview_quota_row(email):
-    used, limit = _interview_usage(email)
-    return {"email": email, "used": used, "limit": limit, "remaining": max(0, limit - used)}
+def _interview_quota_row(email, mode: str = "mock"):
+    used, limit = _interview_usage(email, mode)
+    return {"email": email, "interview_type": "hr" if mode == hr_interview.MODE else "technical",
+            "used": used, "limit": limit, "remaining": max(0, limit - used)}
 
 
 @app.get("/api/admin/interview-quota-list")
@@ -7205,16 +7313,20 @@ async def admin_interview_quota_reset(data: dict, _=Depends(require_admin)):
 
 @app.post("/api/admin/interview-quota-set-limit")
 async def admin_interview_quota_set_limit(data: dict, _=Depends(require_admin)):
-    """limit: non-negative integer, or null to go back to the global default."""
+    """limit: non-negative integer, or null to go back to the global default.
+    interview_type: "technical" (default) or "hr" — which of the student's two limits to set."""
     email = _norm_email(data.get("email"))
     limit = data.get("limit")
+    mode = _parse_interview_type(str(data.get("interview_type") or ""))
     if not email:
         raise HTTPException(400, "email is required")
+    if not mode:
+        raise HTTPException(400, "interview_type must be 'technical' or 'hr'")
     if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit < 0):
         raise HTTPException(400, "limit must be a non-negative integer, or null for the default")
-    if not database.admin_set_interview_limit(email, limit):
+    if not database.admin_set_interview_limit(email, limit, hr=mode == hr_interview.MODE):
         raise HTTPException(500, "Update failed")
-    return {"ok": True, **_interview_quota_row(email)}
+    return {"ok": True, **_interview_quota_row(email, mode)}
 
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -8069,7 +8181,7 @@ async def get_comparison_analysis(session_id: str, _=Depends(require_admin)):
         raise HTTPException(400, "Session does not have candidate email")
 
     # Get previous sessions
-    previous_sessions = get_candidate_previous(email)
+    previous_sessions = get_candidate_previous(email, session.get("mode", "mock"))
 
     # Filter out the current session from history if it exists
     previous_sessions = [s for s in previous_sessions if s.get("session_id") != session_id]
@@ -8114,7 +8226,7 @@ async def get_comparison_report(session_id: str, _=Depends(require_admin)):
         raise HTTPException(400, "Session does not have candidate email")
 
     # Get previous sessions
-    previous_sessions = get_candidate_previous(email)
+    previous_sessions = get_candidate_previous(email, session.get("mode", "mock"))
     previous_sessions = [s for s in previous_sessions if s.get("session_id") != session_id]
 
     if not previous_sessions:

@@ -379,6 +379,11 @@ DO $$ BEGIN
     ALTER TABLE user_interview_quota ADD COLUMN interviews_reset_at TIMESTAMPTZ;
 EXCEPTION WHEN duplicate_column THEN NULL;
 END $$;
+-- Per-student HR interview limit (NULL = the hr_max_interviews_per_user setting).
+DO $$ BEGIN
+    ALTER TABLE user_interview_quota ADD COLUMN max_hr_interviews INTEGER;
+EXCEPTION WHEN duplicate_column THEN NULL;
+END $$;
 
 -- Attempts used without an interview (e.g. a missed LMS booking). Each row counts as
 -- one used interview if occurred_at is after the student's interviews_reset_at.

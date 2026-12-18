@@ -1,4 +1,4 @@
-Latest change: suryanaik, 2026-12-02 — booked slot time: `/api/lms/launch` takes optional `slot_start`; the interview ends at slot start + session minutes, so a late start gets only the time left in the slot (refused with `slot_time_over` when under 5 minutes remain).
+Latest change: suryanaik, 2026-12-17 — HR interview: `/api/lms/launch` and `/api/lms/quota` take optional `interview_type` (`technical` default, or `hr`); see `hr-interview.md`.
 
 # LMS Integration
 
@@ -9,7 +9,7 @@ EduSpark LMS creates interview sessions on this app and reads results back. All 
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/api/lms/launch` | Create a session. 403 `interview_limit_reached` when the student is at their limit. JSON response includes `interview_number`, `max_interviews`, `interviews_remaining`. |
-| GET | `/api/lms/quota?email=` | `interview_count`, `max_interviews`, `interviews_remaining` |
+| GET | `/api/lms/quota?email=&interview_type=` | `interview_count`, `max_interviews`, `interviews_remaining` |
 | GET | `/api/lms/interview-results` | Results from the `lms_interview_results` view |
 
 The LMS can also query `lms_interview_results` directly as the read-only `lms_reader` user (created once by `lms_db_setup.sql`). `schema.sql` drops and recreates the view on every app start, which removes privileges, so it re-grants `SELECT` to `lms_reader` right after creating the view (skipped if the role doesn't exist).
@@ -28,6 +28,10 @@ Optional form field on `/api/lms/launch`: the booked slot's start, ISO 8601 (`20
 - Fewer than 5 minutes of the slot left at launch (`SLOT_MIN_REMAINING_SEC`) → 400 `slot_time_over`. A bad value → 400 `invalid_slot_start`.
 - Without `slot_start` the interview gets the full session minutes from launch, as before.
 - Stored on the session as `slot_start` and `ends_at` (epoch seconds).
+
+## HR interview (`interview_type`)
+
+Optional form field on `/api/lms/launch`: `technical` (default) or `hr`. HR interviews have their own length, limit, pass mark and minimum answers, and their results have `mode = 'hr'` in `lms_interview_results` (technical: `mock`). A finished HR interview has end reason `completed`. Details: `hr-interview.md`.
 
 ## Interview settings (admin-editable)
 
@@ -60,7 +64,7 @@ Admin panel → Configuration → **Interview Settings**. Stored in `RUNTIME_CON
 |---|---|---|---|
 | GET | `/api/admin/interview-quota-list?limit=500` | — | `{default_limit, students: [{email, used, limit, remaining, custom_limit, reset_at, last_interview_at}]}` |
 | POST | `/api/admin/interview-quota-reset` | `{email}` | `{ok, email, used, limit, remaining}` |
-| POST | `/api/admin/interview-quota-set-limit` | `{email, limit}` (`limit: null` = back to default) | `{ok, email, used, limit, remaining}` |
+| POST | `/api/admin/interview-quota-set-limit` | `{email, limit, interview_type?}` (`limit: null` = back to default; `interview_type`: `technical` default or `hr`) | `{ok, email, interview_type, used, limit, remaining}` |
 | POST | `/api/admin/interview-quota-consume` | `{email, ref, reason?, occurred_at?}` | `{ok, already_recorded, email, used, limit, remaining}`; 409 with `remaining: 0` when no attempts are left |
 
 `interview-quota-list` rows also include `missed_slots`, and list students who only have missed slots. The admin panel's Credits tab (`templates/admin.html`) uses these endpoints and shows missed slots next to Used.
